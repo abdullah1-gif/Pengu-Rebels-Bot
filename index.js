@@ -1,5 +1,5 @@
 require("dotenv").config();
-
+const crypto = require("crypto");
 const {
   Client,
   GatewayIntentBits,
@@ -13,6 +13,7 @@ const {
   DISCORD_TOKEN,
   SUPABASE_URL,
   SUPABASE_SERVICE_ROLE_KEY,
+  QUEST_APP_URL,
 } = process.env;
 
 if (!DISCORD_TOKEN) {
@@ -1422,6 +1423,25 @@ async function awardQuestReward(
     ].join("\n"),
   );
 
+// Automatically sync campaign roles after quest completion.
+try {
+  const campaignProgress = await getCampaignProgress(
+    message.author.id,
+    link.wallet_address,
+  );
+
+  await syncCampaignRoles(
+    message.guild,
+    message.author.id,
+    campaignProgress,
+  );
+} catch (campaignError) {
+  console.error(
+    "[CAMPAIGN] Quest role sync failed:",
+    campaignError,
+  );
+}
+
   console.log(
     `[QUEST] ${discordUsername} completed "${quest.quest_name}" | +${questXP} XP | Total XP: ${newXP} | Level: ${newLevel}`,
   );
@@ -1448,11 +1468,30 @@ async function awardQuestReward(
   );
 
   await syncDiscordLevelRole(
-    message,
-    newLevel,
+  message,
+  newLevel,
+);
+
+// Automatically sync campaign roles after XP.
+try {
+  const campaignProgress = await getCampaignProgress(
+    message.author.id,
+    walletAddress,
   );
 
-  return true;
+  await syncCampaignRoles(
+    message.guild,
+    message.author.id,
+    campaignProgress,
+  );
+} catch (campaignError) {
+  console.error(
+    "[CAMPAIGN] Automatic role sync failed:",
+    campaignError,
+  );
+}
+
+return true;
 }
 
 async function checkDiscordQuests(
@@ -1728,6 +1767,121 @@ async function createDiscordAbuseFlag(
     );
 
     return false;
+  }
+}
+
+
+/*
+|--------------------------------------------------------------------------
+| DISCORD WALLET VERIFICATION SESSION
+|--------------------------------------------------------------------------
+*/
+
+async function startDiscordVerification(message) {
+  const discordUserId = message.author.id;
+  const discordUsername = message.author.username;
+
+  if (!QUEST_APP_URL) {
+    console.error("Missing QUEST_APP_URL in .env");
+
+    await message.reply(
+      "Wallet verification is temporarily unavailable. Please contact an administrator.",
+    );
+    return;
+  }
+
+  // Invalidate older unused sessions for this Discord user.
+  const { error: invalidateError } = await supabase
+    .from("discord_verification_sessions")
+    .update({ used: true })
+    .eq("discord_user_id", discordUserId)
+    .eq("used", false);
+
+  if (invalidateError) {
+    console.error(
+      "Could not invalidate previous verification sessions:",
+      invalidateError,
+    );
+
+    await message.reply(
+      "Unable to start verification right now. Please try again.",
+    );
+    return;
+  }
+
+  // The raw token is sent privately; only its SHA-256 hash is stored.
+  const token = crypto.randomBytes(32).toString("hex");
+  const tokenHash = crypto
+    .createHash("sha256")
+    .update(token)
+    .digest("hex");
+
+  const expiresAt = new Date(
+    Date.now() + 10 * 60 * 1000,
+  ).toISOString();
+
+  const { error: insertError } = await supabase
+    .from("discord_verification_sessions")
+    .insert({
+      token_hash: tokenHash,
+      discord_user_id: discordUserId,
+      discord_username: discordUsername,
+      used: false,
+      expires_at: expiresAt,
+    });
+
+  if (insertError) {
+    console.error(
+      "Verification session creation failed:",
+      insertError,
+    );
+
+    await message.reply(
+      "Unable to start verification right now. Please try again.",
+    );
+    return;
+  }
+
+  const verificationUrl = new URL(
+    "/discord-verify",
+    QUEST_APP_URL,
+  );
+
+  verificationUrl.searchParams.set("token", token);
+
+  try {
+    await message.author.send({
+      content: [
+        "🐧 **Hedera Quest — Wallet Verification**",
+        "",
+        "Open the private link below to connect HashPack and verify your wallet.",
+        "",
+        verificationUrl.toString(),
+        "",
+        "⏳ This link expires in 10 minutes and can only be used for this Discord account.",
+        "🔐 Never share this link with anyone.",
+      ].join("\n"),
+    });
+
+    await message.reply(
+      "📩 I've sent your wallet verification link in a DM. Check your Discord messages!",
+    );
+  } catch (dmError) {
+    console.error(
+      "Could not DM verification link:",
+      dmError,
+    );
+
+    // Invalidate the session because the private link was not delivered.
+    await supabase
+      .from("discord_verification_sessions")
+      .update({ used: true })
+      .eq("token_hash", tokenHash)
+      .eq("used", false);
+
+    await message.reply(
+      "I couldn't send you a DM. Enable direct messages from this server, then run `!verify` again. Your verification link was not posted publicly.",
+    );
   }
 }
 
@@ -3260,6 +3414,367 @@ async function handleAdminCommand(
     return;
   }
 
+  
+  if (subCommand === "campaign") {
+    if (!(await requireModerator(message))) {
+      return;
+    }
+
+    const campaignAction = (parts[2] || "").toLowerCase();
+
+    if (campaignAction === "missions") {
+      const { data, error } = await supabase
+        .from("discord_campaign_missions")
+        .select("mission_key, mission_name, difficulty, is_active")
+        .order("id", { ascending: true });
+
+      if (error) {
+        console.error("[CAMPAIGN] Missions lookup failed:", error);
+        await message.reply("Campaign missions could not be loaded.");
+        return;
+      }
+
+      if (!data?.length) {
+        await message.reply("No campaign missions were found.");
+        return;
+      }
+
+      const lines = data.map((mission) =>
+        `• \`${mission.mission_key}\` — ${mission.mission_name} (${mission.difficulty}) ${mission.is_active ? "✅" : "⏸️"}`
+      );
+
+      await message.reply({
+        content: `**Pengu Rebels Campaign Missions**\n${lines.join("\n")}`,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+
+    if (!(await requireAdmin(message))) {
+  return;
+}
+
+    if (campaignAction === "complete") {
+      const targetMember = extractMentionedMember(message);
+      const missionKey = parts[3 + (message.mentions.members.size ? 1 : 0)];
+
+      if (!targetMember || !missionKey) {
+        await message.reply(
+          "Usage: `!admin campaign complete @member <mission_key>`"
+        );
+        return;
+      }
+
+      const link = await getCampaignWallet(targetMember.id);
+
+      if (!link) {
+        await message.reply(
+          "This member has no linked Hedera wallet. They must link a wallet first."
+        );
+        return;
+      }
+
+      const { data: mission, error: missionError } = await supabase
+        .from("discord_campaign_missions")
+        .select("mission_key, is_active")
+        .eq("mission_key", missionKey)
+        .maybeSingle();
+
+      if (missionError || !mission || !mission.is_active) {
+        await message.reply("The mission key is invalid or the mission is inactive.");
+        return;
+      }
+
+      const { error } = await supabase
+        .from("discord_campaign_mission_completions")
+        .insert({
+          discord_user_id: targetMember.id,
+          discord_username: targetMember.user.username,
+          wallet_address: link.wallet_address,
+          mission_key: missionKey,
+          completed_by_discord_user_id: message.author.id,
+        });
+
+      if (error?.code === "23505") {
+        await message.reply("This mission has already been marked as completed for this member.");
+        return;
+      }
+
+      if (error) {
+        console.error("[CAMPAIGN] Mission completion failed:", error);
+        await message.reply("The mission completion could not be saved.");
+        return;
+      }
+
+      // Automatically sync campaign roles after mission completion.
+        try {
+          const updatedProgress = await getCampaignProgress(
+            targetMember.id,
+            link.wallet_address,
+          );
+
+          await syncCampaignRoles(
+            message.guild,
+            targetMember.id,
+            updatedProgress,
+          );
+        } catch (campaignError) {
+          console.error(
+            "[CAMPAIGN] Mission role sync failed:",
+            campaignError,
+          );
+      }
+
+      await message.reply(
+        `✅ Mission \`${missionKey}\` was marked as completed for ${targetMember}.`
+      );
+      return;
+    }
+
+
+    if (campaignAction === "sync") {
+      if (!(await requireAdmin(message))) {
+        return;
+      }
+
+      const targetMember = extractMentionedMember(message);
+
+      if (!targetMember) {
+        await message.reply(
+          "Usage: `!admin campaign sync @member`"
+        );
+        return;
+      }
+
+      const link = await getCampaignWallet(targetMember.id);
+
+      if (!link) {
+        await message.reply(
+          "The member's linked wallet was not found."
+        );
+        return;
+      }
+
+      let progress;
+
+      try {
+        progress = await getCampaignProgress(
+          targetMember.id,
+          link.wallet_address
+        );
+      } catch (error) {
+        console.error(
+          "[CAMPAIGN] Free Mint recovery progress failed:",
+          error
+        );
+
+        await message.reply(
+          "Could not fetch campaign progress. Check the console logs."
+        );
+        return;
+      }
+
+      if (!["selected", "confirmed"].includes(progress.awardStatus)) {
+        await message.reply(
+          "The member's Free Mint award has not been selected or confirmed. No new award was created."
+        );
+        return;
+      }
+
+      try {
+        const role = message.guild.roles.cache.get(
+          CAMPAIGN_ROLE_IDS.freeMint
+        );
+
+        if (!role) {
+          await message.reply(
+            "The Free Mint role was not found. Check the role ID."
+          );
+          return;
+        }
+
+        const member = await message.guild.members.fetch(
+          targetMember.id
+        );
+
+        if (!member.roles.cache.has(role.id)) {
+          await member.roles.add(
+            role,
+            "Pengu Rebels Free Mint role recovery"
+          );
+        }
+
+        const refreshedMember = await message.guild.members.fetch(
+          targetMember.id
+        );
+
+        if (!refreshedMember.roles.cache.has(role.id)) {
+          await message.reply(
+            "Role assignment could not be verified. Check the bot permissions and role hierarchy."
+          );
+          return;
+        }
+
+        await message.reply(
+          `✅ ${targetMember} 's Free Mint role has been verified. Existing award status: **${progress.awardStatus}**.`
+        );
+      } catch (error) {
+        console.error(
+          "[CAMPAIGN] Free Mint role recovery failed:",
+          error
+        );
+
+        await message.reply(
+          "Could not restore the Free Mint role. Check the bot permissions, role hierarchy, and console logs."
+        );
+      }
+
+      return;
+    }
+
+    if (campaignAction === "select") {
+      if (!(await requireAdmin(message))) {
+        return;
+      }
+
+      const targetMember = extractMentionedMember(message);
+
+      if (!targetMember) {
+        await message.reply(
+          "Usage: `!admin campaign select @member [notes]`"
+        );
+        return;
+      }
+
+      const link = await getCampaignWallet(targetMember.id);
+
+      if (!link) {
+        await message.reply("The member's linked wallet was not found.");
+        return;
+      }
+
+      const progress = await getCampaignProgress(
+        targetMember.id,
+        link.wallet_address
+      );
+
+      if (!campaignRequirementMet(progress, "freeMint")) {
+        await message.reply(
+          "The member does not yet meet the Free Mint criteria. Ask them to check their progress with `!campaign`."
+        );
+        return;
+      }
+
+      const notes = content
+        .replace(/^!admin\s+campaign\s+select\s+<@!?\d+>\s*/i, "")
+        .trim();
+
+      const { data, error } = await supabase.rpc(
+        "select_discord_campaign_free_mint_winner",
+        {
+          p_discord_user_id: targetMember.id,
+          p_discord_username: targetMember.user.username,
+          p_wallet_address: link.wallet_address,
+          p_selected_by_discord_user_id: message.author.id,
+          p_notes: notes || null,
+          p_cap: CAMPAIGN_FREE_MINT_CAP,
+        }
+      );
+
+      if (error) {
+        console.error("[CAMPAIGN] Free Mint selection failed:", error);
+        await message.reply(
+          "Free Mint selection failed. Check that the Supabase RPC SQL function has been created."
+        );
+        return;
+      }
+
+      const result = Array.isArray(data) ? data[0] : data;
+
+      if (!result?.success) {
+        await message.reply(
+          result?.reason === "cap_reached"
+            ? "⛔ The 300 Free Mint award limit has been reached."
+            : "Could not select the Free Mint award. Check the member's status and existing award."
+        );
+        return;
+      }
+
+      
+      const updatedProgress = await getCampaignProgress(
+        targetMember.id,
+        link.wallet_address
+      );
+
+      let freeMintRoleAssigned = false;
+
+      try {
+        await syncCampaignRoles(
+          message.guild,
+          targetMember.id,
+          updatedProgress
+        );
+
+        const refreshedMember = await message.guild.members.fetch(
+          targetMember.id
+        );
+
+        freeMintRoleAssigned = refreshedMember.roles.cache.has(
+          CAMPAIGN_ROLE_IDS.freeMint
+        );
+      } catch (campaignError) {
+        console.error(
+          "[CAMPAIGN] Free Mint role sync failed:",
+          campaignError
+        );
+      }
+
+      if (!freeMintRoleAssigned) {
+        await message.reply(
+          `⚠️ ${targetMember} has been selected for Free Mint in the database, but the Discord role assignment could not be verified. Award count: ${result.current_count}/${CAMPAIGN_FREE_MINT_CAP}. An admin should check the role permissions.`
+        );
+        return;
+      }
+
+      await message.reply(
+        `🎉 ${targetMember} has been selected for Free Mint and the role has been verified! Award count: ${result.current_count}/${CAMPAIGN_FREE_MINT_CAP}.`
+      );
+      return;
+    }
+
+    if (campaignAction === "awards") {
+      if (!(await requireAdmin(message))) {
+        return;
+      }
+
+      const { count, error } = await supabase
+        .from("discord_campaign_free_mint_awards")
+        .select("*", { count: "exact", head: true })
+        .in("status", ["selected", "confirmed"]);
+
+      if (error) {
+        console.error("[CAMPAIGN] Award count failed:", error);
+        await message.reply("Could not load the Free Mint award count.");
+        return;
+      }
+
+      await message.reply(
+        `🎁 Free Mint awards selected/confirmed: **${count || 0}/${CAMPAIGN_FREE_MINT_CAP}**`
+      );
+      return;
+    }
+
+     await message.reply(
+      [
+        "**Campaign admin commands**",
+        "`!admin campaign select @member [notes]`",
+        "`!admin campaign awards`",
+        "`!admin campaign sync @member`",
+      ].join("\n")
+    );
+    return;
+  }
+
   if (
     subCommand === "add"
   ) {
@@ -3344,6 +3859,289 @@ async function handleAdminCommand(
   await message.reply(
     "⛔ Unknown admin command. Use `!admin` to see available commands.",
   );
+}
+
+/*
+|--------------------------------------------------------------------------
+| PENGU REBELS CAMPAIGN
+|--------------------------------------------------------------------------
+*/
+
+const CAMPAIGN_ROLE_IDS = {
+  whitelist: "1546800152755568671",
+  og: "1557678555297480744",
+  freeMint: "1559966640681263246",
+};
+
+const CAMPAIGN_FREE_MINT_CAP = 300;
+
+const CAMPAIGN_REQUIREMENTS = {
+  whitelist: {
+    level: 3,
+    activeDays: 5,
+    quests: 7,
+  },
+
+  og: {
+    level: 8,
+    activeDays: 14,
+    quests: 12,
+  },
+
+  freeMint: {
+    level: 10,
+    activeDays: 21,
+    quests: 20,
+  },
+};
+
+function getPakistanDateString(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Karachi",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+
+  const values = Object.fromEntries(
+    parts.map((part) => [part.type, part.value]),
+  );
+
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+async function getCampaignWallet(discordUserId) {
+  const { data, error } = await supabase
+    .from("discord_wallet_links")
+    .select("wallet_address, discord_user_id, discord_username, used, created_at")
+    .eq("discord_user_id", discordUserId)
+    .eq("used", true)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data?.wallet_address ? data : null;
+}
+
+async function recordCampaignActiveDay(message, walletAddress) {
+  if (!message.guild || !walletAddress) return;
+
+  const { error } = await supabase
+    .from("discord_campaign_active_days")
+    .upsert(
+      {
+        discord_user_id: message.author.id,
+        discord_username: message.author.username,
+        wallet_address: walletAddress,
+        active_date: getPakistanDateString(),
+      },
+      {
+        onConflict: "discord_user_id,active_date",
+        ignoreDuplicates: true,
+      },
+    );
+
+  if (error) throw error;
+}
+
+
+
+async function getCampaignProgress(
+  discordUserId,
+  walletAddress,
+) {
+  const [
+    userResult,
+    activeDaysResult,
+    awardResult,
+  ] = await Promise.all([
+    supabase
+      .from("users")
+      .select("id, level, xp, wallet_address")
+      .eq("wallet_address", walletAddress)
+      .maybeSingle(),
+
+    supabase
+      .from("discord_campaign_active_days")
+      .select("active_date", { count: "exact" })
+      .eq("discord_user_id", discordUserId),
+
+    supabase
+      .from("discord_campaign_free_mint_awards")
+      .select("status")
+      .eq("discord_user_id", discordUserId)
+      .maybeSingle(),
+  ]);
+
+  for (const result of [
+    userResult,
+    activeDaysResult,
+    awardResult,
+  ]) {
+    if (result.error) throw result.error;
+  }
+
+  let completedQuestIds = new Set();
+
+  if (userResult.data?.id) {
+    const questResult = await supabase
+      .from("quest_completions")
+      .select("quest_id")
+      .eq("user_id", userResult.data.id);
+
+    if (questResult.error) throw questResult.error;
+
+    completedQuestIds = new Set(
+      (questResult.data || []).map((row) => row.quest_id),
+    );
+  }
+
+  return {
+    level: Number(userResult.data?.level) || 1,
+    xp: Number(userResult.data?.xp) || 0,
+    activeDays:
+      Number(activeDaysResult.count) ||
+      (activeDaysResult.data || []).length,
+    quests: completedQuestIds.size,
+    awardStatus: awardResult.data?.status || null,
+  };
+}
+
+function campaignRequirementMet(progress, type) {
+  const requirement = CAMPAIGN_REQUIREMENTS[type];
+
+  if (!requirement) return false;
+
+  return (
+    progress.level >= requirement.level &&
+    progress.activeDays >= requirement.activeDays &&
+    progress.quests >= requirement.quests
+  );
+}
+
+async function syncCampaignRoles(guild, discordUserId, progress) {
+  if (!guild) return;
+
+  try {
+    const member = await guild.members.fetch(discordUserId);
+    const rolesToAdd = [];
+
+    if (campaignRequirementMet(progress, "whitelist")) {
+      rolesToAdd.push(CAMPAIGN_ROLE_IDS.whitelist);
+    }
+
+    if (campaignRequirementMet(progress, "og")) {
+      rolesToAdd.push(CAMPAIGN_ROLE_IDS.og);
+    }
+
+    if (["selected", "confirmed"].includes(progress.awardStatus)) {
+      rolesToAdd.push(CAMPAIGN_ROLE_IDS.freeMint);
+    }
+
+    for (const roleId of rolesToAdd) {
+      const role = guild.roles.cache.get(roleId);
+
+      if (!role) {
+        console.error(
+          `[CAMPAIGN] Role ${roleId} was not found in guild ${guild.id}.`
+        );
+        continue;
+      }
+
+      if (!member.roles.cache.has(roleId)) {
+        await member.roles.add(
+          role,
+          "Pengu Rebels campaign eligibility"
+        );
+      }
+    }
+  } catch (error) {
+    console.error(
+      `[CAMPAIGN] Role sync failed for Discord user ${discordUserId}:`,
+      error
+    );
+  }
+}
+
+async function showCampaignStatus(message) {
+  try {
+    const link = await getCampaignWallet(
+      message.author.id,
+    );
+
+    if (!link) {
+      await message.reply(
+        "🔗 First, link your Hedera Quest wallet using `!link <code>`. A linked wallet is required to view campaign progress.",
+      );
+      return;
+    }
+
+    const progress = await getCampaignProgress(
+      message.author.id,
+      link.wallet_address,
+    );
+
+    const wl = campaignRequirementMet(
+      progress,
+      "whitelist",
+    );
+
+    const og = campaignRequirementMet(
+      progress,
+      "og",
+    );
+
+    const freeMint = campaignRequirementMet(
+      progress,
+      "freeMint",
+    );
+
+    await message.reply(
+      [
+        "🐧 **Pengu Rebels Campaign Progress**",
+        "",
+        `Level: **${progress.level}/10**`,
+        `Active days: **${progress.activeDays}**`,
+        `Hedera Quest completions: **${progress.quests}**`,
+        "",
+        `Pengu-List (WL): ${
+          wl
+            ? "✅ Eligible"
+            : "⏳ Level 3, 5 active days, 7 completed quests required"
+        }`,
+        `OG Rebel: ${
+          og
+            ? "✅ Eligible"
+            : "⏳ Level 8, 14 active days, 12 completed quests required"
+        }`,
+        `Free Mint: ${
+          freeMint
+            ? "✅ Criteria met; admin selection required"
+            : "⏳ Level 10, 21 active days, 20 completed quests required"
+        }`,
+        `Award status: **${progress.awardStatus || "not selected"}**`,
+        "",
+        "Active days count only when an eligible message successfully earns XP.",
+        "Free Mint winners are selected by an admin, subject to the 300-award cap.",
+      ].join("\n"),
+    );
+
+    await syncCampaignRoles(
+      message.guild,
+      message.author.id,
+      progress,
+    );
+  } catch (error) {
+    console.error(
+      "[CAMPAIGN] Status lookup failed:",
+      error,
+    );
+
+    await message.reply(
+      "Campaign status could not be loaded. Please try again in a little while.",
+    );
+  }
 }
 
 /*
@@ -3555,6 +4353,20 @@ async function awardDiscordXP(message) {
     return;
   }
 
+    // Record campaign activity only after XP is successfully awarded.
+  try {
+    await recordCampaignActiveDay(
+      message,
+      linkRecord.wallet_address,
+    );
+  } catch (campaignError) {
+    // Campaign tracking failure must not interrupt the existing XP system.
+    console.error(
+      "[CAMPAIGN] Active-day recording failed:",
+      campaignError,
+    );
+  }
+  
   const newXP =
     Number(
       atomicResult.new_xp,
@@ -3664,6 +4476,13 @@ client.on(
         return;
       }
 
+      
+      if (content.toLowerCase() === "!verify") {
+      await startDiscordVerification(message);
+      return;
+      }
+
+
       if (
         content.toLowerCase() ===
         "!xp"
@@ -3708,6 +4527,13 @@ client.on(
       ) {
         await showQuests(message);
 
+        return;
+      }
+
+      if (
+      message.content.trim().toLowerCase() === "!campaign"
+      ) {
+        await showCampaignStatus(message);
         return;
       }
 
