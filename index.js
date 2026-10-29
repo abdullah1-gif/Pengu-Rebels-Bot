@@ -38,6 +38,7 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildMembers,
   ],
 });
 
@@ -3422,6 +3423,126 @@ async function handleAdminCommand(
 
     const campaignAction = (parts[2] || "").toLowerCase();
 
+    
+    if (campaignAction === "stats") {
+      if (!(await requireAdmin(message))) {
+        return;
+      }
+
+      const roleIds = {
+        freeMint: CAMPAIGN_ROLE_IDS.freeMint,
+        og: CAMPAIGN_ROLE_IDS.og,
+        wl: CAMPAIGN_ROLE_IDS.whitelist,
+      };
+
+      const caps = {
+        freeMint: CAMPAIGN_FREE_MINT_CAP,
+        og: 400,
+        wl: 500,
+      };
+
+      try {
+        await message.guild.members.fetch();
+
+        const countRole = (roleId) => {
+          const role = message.guild.roles.cache.get(roleId);
+          return role ? role.members.size : 0;
+        };
+
+        const freeMintRoleCount = countRole(roleIds.freeMint);
+        const ogRoleCount = countRole(roleIds.og);
+        const wlRoleCount = countRole(roleIds.wl);
+
+        const { count: dbAwardCount, error } = await supabase
+          .from("discord_campaign_free_mint_awards")
+          .select("*", { count: "exact", head: true })
+          .in("status", ["selected", "confirmed"]);
+
+        if (error) throw error;
+
+        const freeMintCommitted = Math.max(
+          freeMintRoleCount,
+          dbAwardCount || 0
+        );
+
+        const campaigns = [
+          {
+            name: "🎁 Free Mint",
+            count: freeMintCommitted,
+            cap: caps.freeMint,
+            discordCount: freeMintRoleCount,
+            dbCount: dbAwardCount || 0,
+          },
+          {
+            name: "👑 OG Rebel",
+            count: ogRoleCount,
+            cap: caps.og,
+          },
+          {
+            name: "⭐ Pengu-List (WL)",
+            count: wlRoleCount,
+            cap: caps.wl,
+          },
+        ];
+
+        const lines = campaigns.map((campaign) => {
+          const remaining = Math.max(0, campaign.cap - campaign.count);
+          const percentage = Math.min(
+            100,
+            Math.round((campaign.count / campaign.cap) * 100)
+          );
+
+          const barFilled = Math.round(percentage / 10);
+          const bar = "█".repeat(barFilled) + "░".repeat(10 - barFilled);
+
+          return [
+            `**${campaign.name}**`,
+            `\`${bar}\` ${percentage}%`,
+            `Slots: **${campaign.count}/${campaign.cap}**`,
+            `Remaining: **${remaining}**`,
+            remaining === 0 ? "Status: ⛔ SOLD OUT" : "Status: ✅ Available",
+            ...(campaign.discordCount !== undefined
+              ? [
+                  `Discord role members: ${campaign.discordCount}`,
+                  `Database awards: ${campaign.dbCount}`,
+                ]
+              : []),
+          ].join("\n");
+        });
+
+        const uniqueCampaignMembers = new Set();
+
+        for (const roleId of Object.values(roleIds)) {
+          const role = message.guild.roles.cache.get(roleId);
+
+          if (role) {
+            for (const member of role.members.values()) {
+              uniqueCampaignMembers.add(member.id);
+            }
+          }
+        }
+
+        await message.reply({
+          content: [
+            "📊 **Pengu Rebels Campaign Statistics**",
+            "",
+            ...lines,
+            "",
+            `**Total unique campaign members:** ${uniqueCampaignMembers.size}`,
+          ].join("\n"),
+          allowedMentions: { parse: [] },
+        });
+      } catch (error) {
+        console.error("[CAMPAIGN] Stats failed:", error);
+
+        await message.reply(
+          "Could not load campaign stats. Check the bot permissions and console logs."
+        );
+      }
+
+      return;
+    }
+
     if (campaignAction === "missions") {
       const { data, error } = await supabase
         .from("discord_campaign_missions")
@@ -3770,6 +3891,7 @@ async function handleAdminCommand(
         "`!admin campaign select @member [notes]`",
         "`!admin campaign awards`",
         "`!admin campaign sync @member`",
+        "`!admin campaign stats`",
       ].join("\n")
     );
     return;
@@ -4020,6 +4142,23 @@ function campaignRequirementMet(progress, type) {
   );
 }
 
+
+function makeCampaignProgressBar(percentage) {
+  const filled = Math.round(percentage / 10);
+
+  return "█".repeat(filled) + "░".repeat(10 - filled);
+}
+
+function getCampaignPercentage(used, cap) {
+  if (!cap || cap <= 0) return 0;
+
+  return Math.min(
+    100,
+    Math.round((used / cap) * 100),
+  );
+}
+
+
 async function syncCampaignRoles(guild, discordUserId, progress) {
   if (!guild) return;
 
@@ -4140,6 +4279,105 @@ async function showCampaignStatus(message) {
 
     await message.reply(
       "Campaign status could not be loaded. Please try again in a little while.",
+    );
+  }
+}
+
+
+async function showPublicCampaignStats(message) {
+  try {
+    const guild = message.guild;
+
+    if (!guild) return;
+
+    await guild.members.fetch();
+
+    const wlRole = guild.roles.cache.get(
+      CAMPAIGN_ROLE_IDS.whitelist,
+    );
+
+    const ogRole = guild.roles.cache.get(
+      CAMPAIGN_ROLE_IDS.og,
+    );
+
+    const freeMintRole = guild.roles.cache.get(
+      CAMPAIGN_ROLE_IDS.freeMint,
+    );
+
+    if (!wlRole || !ogRole || !freeMintRole) {
+      await message.reply(
+        "Campaign stats are temporarily unavailable. Please try again later.",
+      );
+      return;
+    }
+
+    const { count: selectedAwards, error } = await supabase
+      .from("discord_campaign_free_mint_awards")
+      .select("discord_user_id", { count: "exact", head: true })
+      .in("status", ["selected", "confirmed"]);
+
+    if (error) throw error;
+
+    const wlUsed = wlRole.members.size;
+    const ogUsed = ogRole.members.size;
+    const freeMintUsed = Math.max(
+      freeMintRole.members.size,
+      selectedAwards || 0,
+    );
+
+    const campaigns = [
+      {
+        name: "🟨 Free Mint",
+        used: freeMintUsed,
+        cap: CAMPAIGN_FREE_MINT_CAP,
+      },
+      {
+        name: "🟪 OG Rebel",
+        used: ogUsed,
+        cap: 400,
+      },
+      {
+        name: "🟦 Pengu-List (WL)",
+        used: wlUsed,
+        cap: 500,
+      },
+    ];
+
+    const lines = [
+      "🐧 **PENGU REBELS — CAMPAIGN PULSE**",
+      "",
+      "_Campaign allocation progress_",
+      "",
+    ];
+
+    for (const campaign of campaigns) {
+      const percentage = getCampaignPercentage(
+        campaign.used,
+        campaign.cap,
+      );
+
+      const bar = makeCampaignProgressBar(percentage);
+
+      lines.push(
+        `${campaign.name}`,
+        `\`${bar}\` **${percentage}%**`,
+        "",
+      );
+    }
+
+    lines.push(
+      "**🚀 Keep grinding to get your slot Rebels!**"
+    );
+
+    await message.reply(lines.join("\n"));
+  } catch (error) {
+    console.error(
+      "[CAMPAIGN] Public stats failed:",
+      error,
+    );
+
+    await message.reply(
+      "Campaign stats could not be loaded right now. Please try again later.",
     );
   }
 }
@@ -4531,11 +4769,27 @@ client.on(
       }
 
       if (
-      message.content.trim().toLowerCase() === "!campaign"
-      ) {
-        await showCampaignStatus(message);
-        return;
-      }
+        message.content.trim().toLowerCase() === "!campaign" ||
+        message.content.trim().toLowerCase() === "!campaign stats"
+      )
+
+{
+  const command = content
+    .trim()
+    .toLowerCase()
+    .split(/\s+/);
+
+  if (
+    command[0] === "!campaign" &&
+    command[1] === "stats"
+  ) {
+    await showPublicCampaignStats(message);
+    return;
+  }
+
+  await showCampaignStatus(message);
+  return;
+}
 
       if (
         content
