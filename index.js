@@ -1864,9 +1864,20 @@ async function startDiscordVerification(message) {
       ].join("\n"),
     });
 
-    await message.reply(
-      "📩 I've sent your wallet verification link in a DM. Check your Discord messages!",
+    const confirmation = await message.author.send(
+  "📩 I've sent your wallet verification link. Check your Discord DMs!",
+);
+
+setTimeout(async () => {
+  try {
+    await confirmation.delete();
+  } catch (error) {
+    console.error(
+      "[VERIFY] Confirmation DM cleanup failed:",
+      error,
     );
+  }
+}, 15 * 60 * 1000);
   } catch (dmError) {
     console.error(
       "Could not DM verification link:",
