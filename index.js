@@ -5,6 +5,10 @@ const {
   GatewayIntentBits,
   Events,
   PermissionsBitField,
+  REST,
+  Routes,
+  SlashCommandBuilder,
+  MessageFlags,
 } = require("discord.js");
 
 const { createClient } = require("@supabase/supabase-js");
@@ -1778,20 +1782,39 @@ async function createDiscordAbuseFlag(
 |--------------------------------------------------------------------------
 */
 
-async function startDiscordVerification(message) {
-  const discordUserId = message.author.id;
-  const discordUsername = message.author.username;
+
+async function startDiscordVerification(interaction) {
+  const user = interaction.user;
+  const discordUserId = user.id;
+  const discordUsername = user.username;
+
+  const replyPrivate = async (content) => {
+    await interaction.reply({
+  content,
+  flags: MessageFlags.Ephemeral,
+});
+
+    setTimeout(async () => {
+      try {
+        await interaction.deleteReply();
+      } catch (error) {
+        console.error(
+          "[VERIFY] Private confirmation cleanup failed:",
+          error,
+        );
+      }
+    }, 14 * 60 * 1000);
+  };
 
   if (!QUEST_APP_URL) {
     console.error("Missing QUEST_APP_URL in .env");
 
-    await message.reply(
+    await replyPrivate(
       "Wallet verification is temporarily unavailable. Please contact an administrator.",
     );
     return;
   }
 
-  // Invalidate older unused sessions for this Discord user.
   const { error: invalidateError } = await supabase
     .from("discord_verification_sessions")
     .update({ used: true })
@@ -1804,14 +1827,14 @@ async function startDiscordVerification(message) {
       invalidateError,
     );
 
-    await message.reply(
+    await replyPrivate(
       "Unable to start verification right now. Please try again.",
     );
     return;
   }
 
-  // The raw token is sent privately; only its SHA-256 hash is stored.
   const token = crypto.randomBytes(32).toString("hex");
+
   const tokenHash = crypto
     .createHash("sha256")
     .update(token)
@@ -1837,7 +1860,7 @@ async function startDiscordVerification(message) {
       insertError,
     );
 
-    await message.reply(
+    await replyPrivate(
       "Unable to start verification right now. Please try again.",
     );
     return;
@@ -1851,7 +1874,7 @@ async function startDiscordVerification(message) {
   verificationUrl.searchParams.set("token", token);
 
   try {
-    await message.author.send({
+    await user.send({
       content: [
         "🐧 **Hedera Quest — Wallet Verification**",
         "",
@@ -1864,35 +1887,23 @@ async function startDiscordVerification(message) {
       ].join("\n"),
     });
 
-    const confirmation = await message.author.send(
-  "📩 I've sent your wallet verification link. Check your Discord DMs!",
-);
-
-setTimeout(async () => {
-  try {
-    await confirmation.delete();
-  } catch (error) {
-    console.error(
-      "[VERIFY] Confirmation DM cleanup failed:",
-      error,
+    await replyPrivate(
+      "📩 I've sent your wallet verification link in a DM. Check your Discord messages!",
     );
-  }
-}, 15 * 60 * 1000);
   } catch (dmError) {
     console.error(
       "Could not DM verification link:",
       dmError,
     );
 
-    // Invalidate the session because the private link was not delivered.
     await supabase
       .from("discord_verification_sessions")
       .update({ used: true })
       .eq("token_hash", tokenHash)
       .eq("used", false);
 
-    await message.reply(
-      "I couldn't send you a DM. Enable direct messages from this server, then run `!verify` again. Your verification link was not posted publicly.",
+    await replyPrivate(
+      "I couldn't send you a DM. Enable direct messages from this server, then try `/verify` again. Your verification link was not posted publicly.",
     );
   }
 }
@@ -4695,6 +4706,45 @@ client.once(
 
 /*
 |--------------------------------------------------------------------------
+| SLASH COMMAND HANDLER
+|--------------------------------------------------------------------------
+*/
+
+client.on(
+  Events.InteractionCreate,
+  async (interaction) => {
+    console.log(
+      "[INTERACTION RECEIVED]",
+      interaction.commandName,
+    );
+    try {
+      if (!interaction.isChatInputCommand()) {
+        return;
+      }
+
+      if (interaction.commandName === "verify") {
+        console.log("[SLASH COMMAND] /verify triggered");
+
+        await startDiscordVerification(interaction);
+      }
+    } catch (error) {
+      console.error(
+        "Slash command error:",
+        error,
+      );
+
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({
+          content: "Something went wrong. Please try again.",
+          ephemeral: true,
+        });
+      }
+    }
+  },
+);
+
+/*
+|--------------------------------------------------------------------------
 | MESSAGE HANDLER
 |--------------------------------------------------------------------------
 */
@@ -4711,6 +4761,15 @@ client.on(
         `[MESSAGE] ${message.author.tag}: ${message.content}`,
       );
 
+      if (
+  message.content.trim() === "/verify"
+) {
+  console.log(
+    "[VERIFY DEBUG] /verify received as a normal message, not a slash interaction.",
+  );
+  return;
+}
+
       const content =
         message.content.trim();
 
@@ -4723,12 +4782,6 @@ client.on(
         );
 
         return;
-      }
-
-      
-      if (content.toLowerCase() === "!verify") {
-      await startDiscordVerification(message);
-      return;
       }
 
 
@@ -4908,6 +4961,21 @@ async function startBot() {
   );
 
   await testSupabaseConnection();
+
+const verifyCommand = new SlashCommandBuilder()
+  .setName("verify")
+  .setDescription("Verify your Hedera wallet");
+
+const rest = new REST({ version: "10" }).setToken(DISCORD_TOKEN);
+
+await rest.put(
+  Routes.applicationCommands(process.env.CLIENT_ID),
+  {
+    body: [verifyCommand.toJSON()],
+  },
+);
+
+console.log("Slash command /verify registered!");
 
   await client.login(
     DISCORD_TOKEN,
